@@ -1,4 +1,4 @@
-name: Build Apple Watch Connector
+name: Build Magisk Module Only
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
     branches: [ main ]
 
 jobs:
-  build:
+  build-module:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -17,12 +17,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -37,10 +31,8 @@ jobs:
           set -e
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          echo "ANDROID_HOME=$ANDROID_HOME"
           SDKMANAGER="$(find "$ANDROID_HOME" -type f -name sdkmanager 2>/dev/null | sort | tail -n 1)"
           if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "sdkmanager not found, installing cmdline-tools..."
             mkdir -p "$ANDROID_HOME/cmdline-tools"
             curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-12266719_latest.zip -o /tmp/cmdline-tools.zip
             unzip -q /tmp/cmdline-tools.zip -d "$ANDROID_HOME/cmdline-tools"
@@ -48,32 +40,59 @@ jobs:
             mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
             SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           fi
-          echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses || true
           "$SDKMANAGER" "platform-tools" "platforms;android-36" "build-tools;36.1.0" "ndk;28.2.13676358"
 
-      - name: Build
+      - name: Build Bridge only
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
           ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+          ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/28.2.13676358
         run: |
-          python3 tools/build.py android || (python3 tools/build.py --help; exit 1)
+          set -e
+          BRIDGE_DIR=""
+          for d in "apple-watch-bridge" "Apple Watch-Bridge"; do
+            if [ -d "$d" ]; then BRIDGE_DIR="$d"; break; fi
+          done
+          echo "BRIDGE_DIR=$BRIDGE_DIR"
+          cd "$BRIDGE_DIR"
+          chmod +x gradlew || true
+          ./gradlew :app:assembleRelease --no-daemon
 
-      - name: Collect APK / ZIP
-        if: always()
+      - name: Package Magisk ZIP using official template
         run: |
-          mkdir -p artifacts
-          find . -type f \( -name "*.apk" -o -name "*.zip" \) \
-            -not -path "./.git/*" \
-            -not -path "./artifacts/*" \
-            -exec cp --parents {} artifacts/ \; || true
-          ls -lahR artifacts || true
+          set -e
+          curl -fL -o old-magisk.zip "https://github.com/LordixDemon/apple_watch_connector/releases/download/v1.0.88-bridge-0.2.431/apple-watch-bridge-magisk-0.2.431.zip"
+          mkdir -p magisk_pkg
+          unzip -q old-magisk.zip -d magisk_pkg
 
-      - name: Upload artifacts
-        if: always()
+          echo "=== Old Magisk ZIP contents ==="
+          find magisk_pkg -maxdepth 5 -print
+
+          NEW_APK="$(find . -path '*bridge*' -path '*outputs/apk/release*' -name '*.apk' | head -n 1)"
+          echo "NEW_APK=$NEW_APK"
+
+          APKS="$(find magisk_pkg -type f -name '*.apk')"
+          echo "Old APKs inside template: $APKS"
+
+          if [ -n "$NEW_APK" ] && [ -n "$APKS" ]; then
+            while IFS= read -r f; do
+              cp -f "$NEW_APK" "$f"
+              echo "Replaced $f"
+            done <<< "$APKS"
+          else
+            echo "WARNING: template has no .apk or new apk not found; check contents above"
+          fi
+
+          cd magisk_pkg
+          zip -r -9 ../apple-watch-bridge-magisk-new.zip . -x '.*'
+          cd ..
+          ls -lh apple-watch-bridge-magisk-new.zip
+
+      - name: Upload Magisk Module
         uses: actions/upload-artifact@v4
         with:
-          name: build-output
-          path: artifacts/
-          if-no-files-found: warn
+          name: magisk-module
+          path: apple-watch-bridge-magisk-new.zip
+          if-no-files-found: error
           retention-days: 7
